@@ -72,3 +72,9 @@ Once the build is complete a compiled image can be found in `bin/target/<platfor
 ### Extending OpenMANET
 
 If you want to contribute a custom package for OpenMANET, and can build it as an OpenWRT package, feel free to open a pull request in the [OpenMANET Packages Repository](https://github.com/OpenMANET/packages).
+
+## About this repository
+
+This repository is the release mirror of Larchway: the firmware tree derived from OpenMANET firmware together
+with our modifications to it. Changes are prepared elsewhere and published here by export, so pull requests are
+not merged on GitHub. To report a problem or propose a change, please open an issue or attach a patch to one.
