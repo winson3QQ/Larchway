@@ -11,8 +11,15 @@ dtoverlay=disable-bt
 [pi3]
 dtoverlay=disable-bt
 dtparam=i2c1=on
+# Pin the core clock: on BCM283x the SPI clock is derived
+# from core_freq, and on a Pi 3 core_freq scales down with load - measured at
+# 287.5 MHz while idle on a 3A+, against core_freq=400. A drifting core clock
+# means a drifting MM6108 SPI clock. Verified pinned at 400 MHz after this.
+core_freq_min=400
 [pi4]
 dtoverlay=miniuart-bt
+# BT on the mini UART needs a fixed core clock (baud derives from it; idle drops to 200 MHz)
+core_freq_min=500
 dtparam=i2c1=on
 [cm4]
 # This overlay is used to allow m.2 wifi cards
@@ -42,7 +49,29 @@ dtoverlay=uart5
 dtparam=act_led_trigger=none
 
 # adds ramoops device tree overlay
-dtoverlay=ramoops
+# Board-conditional: the reserved-memory reg property must
+# match the SoC's #address-cells. ramoops-pi4 carries a 3-cell reg (64-bit
+# address) which is correct on bcm2711; on bcm2710 the DT expects 2 cells and the
+# node is rejected at boot --
+#   OF: fdt: Reserved memory: invalid reg property in 'ramoops@b000000', skipping node
+# -- leaving the board with no crash black-box at all. The generic ramoops overlay
+# has the 2-cell reg; verified on a Pi 3A+ (sysrq crash captured to
+# pstore, dmesg-ramoops-0 contained the pre-panic marker).
+# NB bcm2710 devices reuse this file via IMAGE/sysupgrade := ... | boot-2710 | boot-ekh01.
+[pi4]
+dtoverlay=ramoops-pi4,console-size=0x8000
+[pi3]
+dtoverlay=ramoops,console-size=0x8000
+# Headless node: reclaim GPU RAM (512 MB board) - no display,
+# and the camera stack is not built for this board.
+# MUST sit after the [all] block above: config.txt is LAST-WINS, and [all] sets
+# gpu_mem_512=128. An earlier [pi3] override is silently defeated by it - measured
+# on a 3A+: with the override placed before [all], vcgencmd still
+# reported arm=448M gpu=64M.
+gpu_mem_512=16
+[pi02]
+dtoverlay=ramoops,console-size=0x8000
+[all]
 
 # automatically load sensor dtoverlays
 camera_auto_detect=1
