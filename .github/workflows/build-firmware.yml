@@ -138,6 +138,18 @@ jobs:
 
       # With checks_only the job ends here. Every step below needs the compiled tree and
       # carries `!inputs.checks_only`; a new step below this line needs it too.
+      # The SDK compiles further packages against this tree, and the ImageBuilder makes an image from
+      # compiled packages; neither has to compile the tree again. Only the build workflow selects them,
+      # so the board configurations stay as they are.
+      - name: Also make the SDK and the ImageBuilder
+        if: ${{ !inputs.checks_only }}
+        shell: bash
+        run: |
+          set -eu
+          printf 'CONFIG_SDK=y\nCONFIG_IB=y\n' >> .config
+          make defconfig > /dev/null
+          grep -qx 'CONFIG_SDK=y' .config && grep -qx 'CONFIG_IB=y' .config
+
       - name: Install package signing key
         if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
         env:
@@ -220,6 +232,17 @@ jobs:
           path: artifacts/${{ inputs.board }}/*
           if-no-files-found: error
           retention-days: 5
+
+      - name: Upload the SDK and the ImageBuilder
+        if: ${{ !inputs.checks_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: sdk-imagebuilder-${{ inputs.board }}
+          path: |
+            bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/*-sdk-*.tar.*
+            bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/*-imagebuilder-*.tar.*
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload target packages
         if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
