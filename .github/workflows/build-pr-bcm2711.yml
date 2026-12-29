@@ -1,24 +1,92 @@
 name: Build Firmware (PR) on bcm2711
 
+# Changes are published here by export; pull requests are not merged on GitHub (see the README).
+# This workflow still runs on a pull request, so that a proposed change gets a result, and on manual
+# dispatch. The full build takes about two hours, so not every pull request runs it:
+#   * every PR runs `checks`: the checks that need no compile (no-product-feed gate, self-tests);
+#   * a PR that pins (changes feeds.conf.default) runs `build` instead: the whole
+#     build, with the same checks at its start and the image checks at its end. A pin is the point
+#     where a set of changes becomes an image;
+#   * `gate` is the single verdict of a run: it passes only when the job this PR needed
+#     has passed, so a pin PR never passes on the short checks alone.
+# workflow_dispatch runs the whole build on any ref (for example a kernel change before its pin).
+# Tools outside this repository read this workflow's runs by its file name and by the job name
+# "Build ekh-bcm2711": keep both stable.
+
 permissions:
   contents: read
 
 on:
   pull_request:
-    paths:
-    - 'boards/ekh-bcm2711/**'
-    - 'boards/common/**'
-    - 'include/kernel*'
-    - 'package/kernel/**'
-    - 'target/linux/bcm27xx/**'
-    - 'feeds.conf.default'
+  workflow_dispatch:
+
+concurrency:
+  group: pr-bcm2711-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-ekh-bcm2711:
-    name: Build ekh-bcm2711
+  changes:
+    name: Pin or not
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.d.outputs.full }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
+        with:
+          fetch-depth: 0
+      - name: Does this change pin?
+        id: d
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail   # pipefail: the verdict is piped to tee, its failure must fail the step
+          if [ "$EVENT" != pull_request ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"; echo "manual run: whole build"; exit 0
+          fi
+          # a diff that cannot be made fails this job (and so the gate): it never reads as "no pin"
+          bash scripts/ci-pr-verdict.sh pin "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks ekh-bcm2711
+    needs: changes
+    if: needs.changes.outputs.full == 'false'
     uses: ./.github/workflows/build-firmware.yml
     with:
       board: ekh-bcm2711
       target: bcm27xx
       subtarget: bcm2711
       description: "Raspberry Pi 4, CM4"
+      checks_only: true
+
+  build-ekh-bcm2711:
+    name: Build ekh-bcm2711
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    uses: ./.github/workflows/build-firmware.yml
+    with:
+      board: ekh-bcm2711
+      target: bcm27xx
+      subtarget: bcm2711
+      description: "Raspberry Pi 4, CM4"
+
+  gate:
+    name: PR gate bcm2711
+    needs: [changes, checks, build-ekh-bcm2711]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
+      - name: The job this change needed has passed
+        shell: bash
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          FULL: ${{ needs.changes.outputs.full }}
+          CHECKS: ${{ needs.checks.result }}
+          BUILD: ${{ needs.build-ekh-bcm2711.result }}
+        run: bash scripts/ci-pr-verdict.sh gate "$CHANGES" "$FULL" "$CHECKS" "$BUILD"

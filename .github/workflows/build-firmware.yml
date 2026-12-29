@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: ''
+      checks_only:
+        description: 'Stop after the checks that need no compile (no-product-feed gate, self-tests).'
+        required: false
+        type: boolean
+        default: false
     secrets:
       USIGN_PRIVATE_KEY:
         description: 'usign private key used to sign package indexes. Optional; an ephemeral key is generated when absent.'
@@ -45,11 +50,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
         with:
           fetch-depth: 0
 
       - name: Free up disk space
+        if: ${{ !inputs.checks_only }}
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -66,8 +72,11 @@ jobs:
             libnl-genl-3-dev libgps-dev libcap-dev pkg-config libopus-dev \
             libopusfile-dev portaudio19-dev net-tools libpcre3-dev libpcre3 upx-ucl
 
+      # not with checks_only: that run downloads nothing, and saving its empty dl/ under this key would
+      # leave the next full build with a cache hit and no downloads
       - name: Setup cache
-        uses: actions/cache@v5
+        if: ${{ !inputs.checks_only }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25   # v5
         with:
           path: |
             dl
@@ -91,12 +100,46 @@ jobs:
           GIT_TERMINAL_PROMPT=0 git ls-remote git@github.com:OpenMANET/go-alfred.git HEAD
           GIT_TERMINAL_PROMPT=0 git ls-remote ssh://git@github.com/OpenMANET/protobufs.git HEAD
 
-      - name: Configure build for ${{ inputs.board }}
+      # This tree is the stand-alone base: the GPL source, its modifications and what a base image needs. The product
+      # (its feed and its packages) is added by the product repository at build time, never here. A feed line or a
+      # package selection of the product in this tree fails the job before anything is configured.
+      - name: No product feed and no product package selected
+        shell: bash
         run: |
-          ./scripts/openmanet_setup.sh -i -b ${{ inputs.board }}
+          set -eu
+          if grep -niE 'batman' feeds.conf.default; then
+            echo "feeds.conf.default names a product feed"; exit 1
+          fi
+          n=$(find boards -name '*_diffconfig' | wc -l)
+          [ "$n" -gt 0 ] || { echo "no *_diffconfig under boards/: nothing was checked"; exit 1; }
+          if grep -rnE --include='*_diffconfig' '^CONFIG_PACKAGE_batman-' boards/; then
+            echo "a diffconfig selects a product package"; exit 1
+          fi
+          echo "ok: feeds.conf.default names no product feed; $n diffconfig files select no product package"
 
+      # A board with a committed recipe (boards/<board>/larchway-recipe) is configured with exactly those
+      # openmanet_setup.sh arguments; any other board with `-b <board>` (upstream behaviour).
+      - name: Configure build for ${{ inputs.board }}
+        shell: bash
+        run: |
+          set -eu
+          R="-b ${{ inputs.board }}"
+          if [ -f "boards/${{ inputs.board }}/larchway-recipe" ]; then
+            R=$(grep -v '^#' "boards/${{ inputs.board }}/larchway-recipe" | tr '\n' ' ')
+          fi
+          echo "openmanet_setup.sh -i $R"
+          # shellcheck disable=SC2086  # the recipe is a word list on purpose
+          ./scripts/openmanet_setup.sh -i $R
+          if [ -e feeds/batman ]; then echo "feeds/batman exists in a base build"; exit 1; fi
+
+      # The pin / gate decisions of build-pr-bcm2711.yml, every case (needs no build)
+      - name: PR verdict self-test
+        run: bash scripts/test-ci-pr-verdict.sh
+
+      # With checks_only the job ends here. Every step below needs the compiled tree and
+      # carries `!inputs.checks_only`; a new step below this line needs it too.
       - name: Install package signing key
-        if: inputs.releasepackages
+        if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
         env:
           USIGN_PRIVATE_KEY: ${{ secrets.USIGN_PRIVATE_KEY }}
           USIGN_PUBLIC_KEY: ${{ secrets.USIGN_PUBLIC_KEY }}
@@ -123,10 +166,12 @@ jobs:
           echo "Installed persistent package signing key."
 
       - name: Download dependencies
+        if: ${{ !inputs.checks_only }}
         run: |
           make download -j$(nproc)
 
       - name: Build firmware
+        if: ${{ !inputs.checks_only }}
         shell: bash
         run: |
           set -o pipefail
@@ -134,6 +179,7 @@ jobs:
           echo "Build completed for ${{ inputs.board }}"
 
       - name: Check build output
+        if: ${{ !inputs.checks_only }}
         run: |
           ls -lah bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/
           echo "=== Images created ==="
@@ -142,6 +188,7 @@ jobs:
           find bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/ -name "*.buildinfo"
 
       - name: Prepare artifacts
+        if: ${{ !inputs.checks_only }}
         run: |
           mkdir -p artifacts/${{ inputs.board }}
           cp bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/*.img.gz artifacts/${{ inputs.board }}/ 2>/dev/null || true
@@ -152,8 +199,22 @@ jobs:
           echo "Target: ${{ inputs.target }}/${{ inputs.subtarget }}" >> artifacts/${{ inputs.board }}/BOARD_INFO.txt
           echo "Build Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")" >> artifacts/${{ inputs.board }}/BOARD_INFO.txt
 
+      # The reverse of the first gate, on what was BUILT: the image manifest holds no product package.
+      - name: Image manifest gate
+        if: ${{ !inputs.checks_only && (inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710') }}
+        shell: bash
+        run: |
+          set -eu
+          MAN=$(ls "bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}"/*.manifest | head -1)
+          [ -s "$MAN" ] || { echo "no image manifest: nothing was checked"; exit 1; }
+          if grep -nE '^batman-' "$MAN"; then
+            echo "a product package is in the base image"; exit 1
+          fi
+          cp "$MAN" "artifacts/${{ inputs.board }}/image.manifest"
+
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        if: ${{ !inputs.checks_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: firmware-${{ inputs.board }}
           path: artifacts/${{ inputs.board }}/*
@@ -161,8 +222,8 @@ jobs:
           retention-days: 5
 
       - name: Upload target packages
-        if: inputs.releasepackages
-        uses: actions/upload-artifact@v7
+        if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: packages-targets-${{ inputs.target }}--${{ inputs.subtarget }}
           path: bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/packages/
@@ -170,8 +231,8 @@ jobs:
           retention-days: 1
 
       - name: Upload arch packages
-        if: inputs.releasepackages && inputs.cpu_arch != ''
-        uses: actions/upload-artifact@v7
+        if: ${{ !inputs.checks_only && (inputs.releasepackages && inputs.cpu_arch != '') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: packages-arch-${{ inputs.cpu_arch }}
           path: bin/packages/${{ inputs.cpu_arch }}/
@@ -179,8 +240,8 @@ jobs:
           retention-days: 1
 
       - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
+        if: ${{ !inputs.checks_only && (failure()) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: build-log-${{ inputs.board }}
           path: build.log

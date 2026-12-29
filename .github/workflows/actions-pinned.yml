@@ -1,0 +1,28 @@
+name: actions pinned
+# Every action used by a workflow of this repository is pinned by a full commit id (a tag can be moved).
+# A local reusable workflow (./.github/workflows/...) is part of this repository and needs no pin.
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pinned:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
+      - name: Every action is pinned by a full commit id
+        shell: bash
+        run: |
+          set -eu
+          n=0; bad=0
+          while IFS= read -r line; do
+            n=$((n + 1))
+            u=$(sed -E -e 's/^[^:]*:[0-9]+://' -e 's/[[:space:]]+#.*$//' -e 's/^[[:space:]-]*uses:[[:space:]]*//' -e "s/[\"']//g" <<< "$line")
+            case "$u" in ./.github/workflows/*) continue ;; esac
+            if ! grep -qE '^[^@[:space:]]+@[0-9a-f]{40}$' <<< "$u"; then echo "not pinned: $line"; bad=$((bad + 1)); fi
+          done < <(grep -rnE '^[[:space:]-]*uses:' .github/workflows --include='*.yml' --include='*.yaml')
+          [ "$n" -gt 0 ] || { echo "no uses: line found: nothing was checked"; exit 1; }
+          [ "$bad" = 0 ] || exit 1
+          echo "ok: $n uses: lines, all pinned"
