@@ -140,11 +140,20 @@ patch_feeds_packages(){
     echo "Applying patches from: $PATCHES_DIR"
 
     # Iterate over all patch files in the board-specific patches directory
+    # A failed patch stops setup. Upstream ignores it and prints "All patches applied
+    # successfully" anyway, so an image can be built without a patch. The feeds are
+    # reset to their pins first (-i block below), so every patch must apply cleanly — which also means
+    # a patch upstream has since absorbed must be deleted, not left to be "skipped".
+    # patches/<board>/ must only touch feeds/: the reset covers feeds/, not the firmware tree itself, so a
+    # patch of package/ or target/ would be "previously applied" on the second -i and stop setup.
     for patch_file in "$PATCHES_DIR"/*.patch; do
         if [ -e "$patch_file" ]; then
             echo "Applying patch: $patch_file"
             if patch -N -p1 < "$patch_file"; then
                 echo "Patch applied successfully."
+            else
+                echo "ERROR: patch $patch_file failed" >&2
+                exit 1
             fi
         fi
     done
@@ -215,17 +224,53 @@ if [ -z "$MODE" ] && [ -z "$INITIALIZE" ]; then
 fi
 
 if [ "${INITIALIZE}" ]; then
+    # The marker says which board's patches the feeds carry; a build wrapper can re-run -i
+    # when it is not the board being built. Drop it FIRST, so an -i that dies anywhere below (reset,
+    # patch, install, Ctrl-C) forces the next build to re-init instead of trusting half-reset feeds.
+    rm -f feeds/.batman-patched-board
+    # The marker also records WHICH patch set was applied (content digest of patches/<board>/),
+    # so a wrapper can re-init when a board patch is added, changed or removed. Computed here, BEFORE the
+    # patches are applied, so a patch dir edited while -i runs can never be recorded as applied.
+    PATCH_DIGEST=$(sh scripts/board-patch-digest.sh "${BOARD:-none}")
     # feeds install never removes existing symlinks, so start from a clean
     # slate to keep -i idempotent from any prior tree state.
     ./scripts/feeds uninstall -a
     ./scripts/feeds update -a
+    # "feeds update" leaves a pinned feed's working tree alone, so the board patches of an
+    # earlier -i (possibly for the OTHER board — one tree builds both) were still there and got applied
+    # a second time (a new-file patch is appended twice). Reset every feed checkout to its commit first
+    # (reset --hard: staged leftovers too).
+    # Untracked files go (clean -fd); ignored files stay (luci builds host tools in-tree), except the
+    # .rej/.orig leftovers of earlier patch runs. feeds/batman (a product feed, when one is added) is never
+    # patched here: leave a developer's local edits there alone.
+    for d in feeds/*/; do
+        d=${d%/}
+        [ -d "$d/.git" ] && [ "$d" != feeds/batman ] || continue
+        { git -C "$d" reset -q --hard && git -C "$d" clean -fdq && git -C "$d" clean -fqX -- '*.rej' '*.orig'; } \
+            || { echo "ERROR: cannot reset $d" >&2; exit 1; }
+    done
     #patch packages if necessary and re-create index files
     patch_feeds_packages "${BOARD:-}"
+    # One set of golang build rules for every Go package. The installed `golang` is
+    # OpenMANET's multi-version meta package (go-$(GO_DEFAULT_VERSION) in staging_dir/hostpkg/lib, no
+    # unversioned `go`); its rules (= upstream openwrt-25.12's) put that go on PATH. The packages feed's
+    # 24.10 rules do not, so runc/containerd/dockerd/docker silently built with the host's system go
+    # (1.22.2, EOL). Copy the rules over (the feeds were just reset, so this is deterministic).
+    for f in golang-package.mk golang-values.mk golang-compiler.mk golang-host-build.mk golang-build.sh go-gcc-helper go-strip-helper; do
+        cp -p "feeds/openmanet/lang/golang/$f" "feeds/packages/lang/golang/$f" || { echo "ERROR: cannot sync golang rule $f" >&2; exit 1; }
+    done
     ./scripts/feeds update -i
     ./scripts/feeds install -p openmanet -a
     ./scripts/feeds install -a
+    # batman-adv/batctl come from the routing feed (openwrt-24.10 maintenance line,
+    # 2024.3 + 101/77 backports), not OpenMANET's 2025.4. "install -f" is a no-op for a package
+    # another feed already installed, so uninstall first.
+    ./scripts/feeds uninstall batman-adv batctl
+    ./scripts/feeds install -p routing batman-adv batctl
 
     ./scripts/feeds install -f -p morse iwinfo
+    # -i completed: the feeds now carry exactly this board's patches
+    echo "${BOARD:-none} ${PATCH_DIGEST}" > feeds/.batman-patched-board
 fi
 
 case "${MODE}" in

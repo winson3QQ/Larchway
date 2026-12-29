@@ -1,0 +1,2 @@
+# openmanet_setup.sh arguments for this board — read by CI (build-firmware.yml) and by any build wrapper.
+-b ekh-bcm2711 -x mm6108only

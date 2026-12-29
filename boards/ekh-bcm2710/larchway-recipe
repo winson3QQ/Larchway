@@ -1,0 +1,3 @@
+# openmanet_setup.sh arguments for this board — read by CI (build-firmware.yml) and by any build wrapper.
+# Minimal target + HaLow SPI/mm6108, tools, PTT, onboard radio only, bcm2710 trim.
+-b ekh-bcm2710 -m -x spi -x mm6108only -x utils -x ptt -x onboardradioonly -x bcm2710trim
